@@ -176,11 +176,15 @@ class DataCollector:
 
     def _parse_free(self) -> MemoryData:
         import re
+
+        free_output = self.ssh.execute_command("free -b")
+        free_lines = free_output.strip().split("\n")
+
         meminfo_output = self.ssh.execute_command("cat /proc/meminfo")
-        lines = meminfo_output.strip().split("\n")
+        meminfo_lines = meminfo_output.strip().split("\n")
 
         meminfo = {}
-        for line in lines:
+        for line in meminfo_lines:
             match = re.match(r"^(\w+):\s+(\d+)\s*(kB)?$", line.strip(), re.IGNORECASE)
             if match:
                 key = match.group(1)
@@ -189,17 +193,42 @@ class DataCollector:
                     value *= 1024
                 meminfo[key] = value
 
-        total = meminfo.get("MemTotal", 0)
-        free = meminfo.get("MemFree", 0)
+        total = 0
+        used = 0
+        free = 0
+        shared = 0
+        buff_cache = 0
+        available = 0
+
+        if len(free_lines) >= 2:
+            mem_line = free_lines[1].split()
+            if len(mem_line) >= 7:
+                total = int(mem_line[1])
+                used = int(mem_line[2])
+                free = int(mem_line[3])
+                shared = int(mem_line[4])
+                buff_cache = int(mem_line[5])
+                available = int(mem_line[6])
+
+        if total == 0:
+            total = meminfo.get("MemTotal", 0)
+            free = meminfo.get("MemFree", 0)
+            available = meminfo.get("MemAvailable", free)
+            used = total - available
+
         buffers = meminfo.get("Buffers", 0)
         cached = meminfo.get("Cached", 0) + meminfo.get("SReclaimable", 0)
-        available = meminfo.get("MemAvailable", free + buffers + cached)
-        shared = meminfo.get("Shmem", 0)
-        used = total - free - buffers - cached
 
         swap_total = meminfo.get("SwapTotal", 0)
         swap_free = meminfo.get("SwapFree", 0)
         swap_used = swap_total - swap_free
+
+        if len(free_lines) >= 3:
+            swap_line = free_lines[2].split()
+            if len(swap_line) >= 4:
+                swap_total = int(swap_line[1])
+                swap_used = int(swap_line[2])
+                swap_free = int(swap_line[3])
 
         return MemoryData(
             total=total,
@@ -254,7 +283,7 @@ class DataCollector:
                     header_line = line
                 elif "Average:" in line:
                     avg_line = line
-                elif "all" in line and "%" not in line and "CPU" not in line:
+                elif "all" in line and "%" not in line and "CPU" not in line and "Average:" not in line:
                     data_lines.append(line)
 
             if not header_line:
@@ -275,45 +304,67 @@ class DataCollector:
             if len(col_indices) < 4:
                 return None
 
-            target_line = avg_line if avg_line else (data_lines[-1] if data_lines else None)
+            target_line = None
+            if data_lines:
+                target_line = data_lines[-1]
+            elif avg_line:
+                target_line = avg_line
+
             if not target_line:
                 return None
 
             target_parts = target_line.split()
 
-            header_all_index = -1
-            for i, part in enumerate(header_parts):
-                if part == "CPU":
-                    header_all_index = i
-                    break
+            has_time_am_pm = False
+            if len(target_parts) >= 2:
+                if target_parts[1] in ["AM", "PM", "am", "pm"]:
+                    has_time_am_pm = True
 
-            target_all_index = -1
+            all_index = -1
             for i, part in enumerate(target_parts):
                 if part == "all":
-                    target_all_index = i
+                    all_index = i
                     break
 
-            if header_all_index < 0 or target_all_index < 0:
+            if all_index < 0:
                 return None
 
-            offset = target_all_index - header_all_index
+            user = 0.0
+            system = 0.0
+            iowait = 0.0
+            idle = 0.0
 
-            def get_col_value(col_name):
-                if col_name not in col_indices:
-                    return 0.0
-                header_idx = col_indices[col_name]
-                target_idx = header_idx + offset
-                if target_idx < len(target_parts):
-                    try:
-                        return float(target_parts[target_idx])
-                    except (ValueError, IndexError):
-                        return 0.0
-                return 0.0
+            if has_time_am_pm:
+                user_idx = all_index + 1
+                system_idx = all_index + 3
+                iowait_idx = all_index + 4
+                idle_idx = all_index + 6
 
-            user = get_col_value("user")
-            system = get_col_value("system")
-            iowait = get_col_value("iowait")
-            idle = get_col_value("idle")
+                if user_idx < len(target_parts):
+                    user = float(target_parts[user_idx])
+                if system_idx < len(target_parts):
+                    system = float(target_parts[system_idx])
+                if iowait_idx < len(target_parts):
+                    iowait = float(target_parts[iowait_idx])
+                if idle_idx < len(target_parts):
+                    idle = float(target_parts[idle_idx])
+            else:
+                user_idx = all_index + 1
+                system_idx = all_index + 3
+                iowait_idx = all_index + 4
+                idle_idx = all_index + 6
+
+                if idle_idx >= len(target_parts):
+                    idle_idx = all_index + 5
+
+                if user_idx < len(target_parts):
+                    user = float(target_parts[user_idx])
+                if system_idx < len(target_parts):
+                    system = float(target_parts[system_idx])
+                if iowait_idx < len(target_parts):
+                    iowait = float(target_parts[iowait_idx])
+                if idle_idx < len(target_parts):
+                    idle = float(target_parts[idle_idx])
 
             return CPUData(
                 user=user,
